@@ -12,6 +12,22 @@
 | Do the captions match? | SRT, WebVTT or JSON checked against text and optional independent speech boundaries |
 | Did the file survive export? | Decode checks, presentation timestamps, dimensions, duration, cadence, silence and dark or static intervals |
 
+**[下载技能 ZIP](https://github.com/lsall357357/video-sync-qa/releases/latest/download/video-sync-qa.zip)**　·　[配套技能 · 本地配音助手](https://github.com/lsall357357/local-narration-studio)　·　[Agent 安装说明](AGENTS.md)
+
+## 安装 Skill · Install
+
+有 Node.js 时，在目标项目目录运行以下命令，选择使用的 Agent。
+
+```sh
+npx skills add lsall357357/video-sync-qa --skill video-sync-qa
+```
+
+**豆包 / WorkBuddy 对话安装**　可复制下面这句话给支持安装本地技能的助手。
+
+> 请从 https://github.com/lsall357357/video-sync-qa/tree/main/skills/video-sync-qa 安装 视频音画同步与成片验收（video-sync-qa），检查运行环境并告诉我是否可用。如果当前环境无法直接安装，请给我技能 ZIP 下载地址和手动导入步骤。
+
+**手动导入**　支持上传技能的客户端可使用上方 ZIP，包内根目录含 `SKILL.md`。仅支持解压安装时，将内容解压到技能目录下名为 `video-sync-qa` 的子文件夹。运行时需允许执行本地脚本。验收需要 Python 和 PyAV、NumPy、Pillow。可用 setup 在独立环境安装依赖。
+
 ## Install as a skill · 安装
 
 Ask Codex with access to this repository.

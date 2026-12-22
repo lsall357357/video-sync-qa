@@ -1,0 +1,15 @@
+# video-sync-qa · 视频音画同步与成片验收
+
+> Local audio/video sync, subtitle validation, cue timing and revision comparisons.
+
+## Install
+
+- [Agent installation and verification](https://raw.githubusercontent.com/lsall357357/video-sync-qa/main/AGENTS.md)
+- [Skill instructions](https://raw.githubusercontent.com/lsall357357/video-sync-qa/main/skills/video-sync-qa/SKILL.md)
+- [Download standalone skill ZIP](https://github.com/lsall357357/video-sync-qa/releases/latest/download/video-sync-qa.zip)
+
+## Reference
+
+- [Commands and requirements](https://raw.githubusercontent.com/lsall357357/video-sync-qa/main/skills/video-sync-qa/references/checks.md)
+- [README](https://raw.githubusercontent.com/lsall357357/video-sync-qa/main/README.md)
+- [License](https://raw.githubusercontent.com/lsall357357/video-sync-qa/main/LICENSE)
