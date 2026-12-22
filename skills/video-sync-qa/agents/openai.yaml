@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Sync QA · 成片验收"
+  short_description: "核对成片旁白、画面和字幕时点，定位音画漂移与返修越界"
+  default_prompt: "用 $video-sync-qa 验收这条成片，按时间列出音画、字幕和返修问题。"
