@@ -21,8 +21,8 @@ def thumbnail(frame):
     return frame.reformat(width=192, height=108, format="rgb24").to_ndarray().astype("int16")
 
 
-def still(frame):
-    scale = min(640 / frame.width, 480 / frame.height, 1)
+def still(frame, full=False):
+    scale = 1 if full else min(640 / frame.width, 480 / frame.height, 1)
     img = frame.reformat(
         width=max(1, round(scale * frame.width)),
         height=max(1, round(scale * frame.height)),
@@ -34,12 +34,13 @@ def still(frame):
 
 
 def capture(out, items, t, frame, label, prior=None):
-    if len(items) >= 96:
-        return
-    dest = f"frame-{len(items):03d}.jpg"
-    img = still(frame)
+    batch = len(items) // 80 + 1
+    dest = f"batch-{batch:03d}/frame-{len(items):04d}.jpg"
+    (out / dest).parent.mkdir(exist_ok=True)
+    full = "caption #" in label or "outside edit" in label
+    img = still(frame, full)
     if prior is not None:
-        base = still(prior)
+        base = still(prior, full)
         pair = Image.new(
             "RGB", (base.width + img.width + 3, max(base.height, img.height)), "#303840"
         )
@@ -47,7 +48,9 @@ def capture(out, items, t, frame, label, prior=None):
         pair.paste(img, (base.width + 3, 0))
         img = pair
     img.save(out / dest, quality=90)
-    items.append(dict(at=round(t, 5), label=label, file=dest, comparison=prior is not None))
+    items.append(
+        dict(at=round(t, 5), label=label, file=dest, batch=batch, comparison=prior is not None)
+    )
 
 
 def region_changes(events, t, pixels, refs):
@@ -113,12 +116,62 @@ def scan(args, events, issue, report):
         return compare(current, stream, None, args, events, issue, report)
 
 
+def local_change(diff, frame, prior):
+    # Revisit the strongest small change at native resolution to distinguish
+    # a changed glyph from low-level codec noise in a downscaled frame.
+    peaks = diff.max(axis=2)
+    if peaks.max() < 20:
+        return False
+    row, col = np.unravel_index(peaks.argmax(), peaks.shape)
+    x, y = int((col + 0.5) * frame.width / 192), int((row + 0.5) * frame.height / 108)
+
+    def crop(f):
+        return f.to_ndarray(format="gray")[max(0, y - 24) : y + 25, max(0, x - 24) : x + 25].astype(
+            "int16"
+        )
+
+    delta = np.abs(crop(frame) - crop(prior))
+    return bool((delta > 55).sum() >= 12 and (delta > 90).sum() >= 4)
+
+
+def rebase(baseline, plan, fps):
+    if not fps:
+        raise ValueError("Retiming requires a known frame rate")
+    start, old_end, new_end = (
+        math.ceil(plan[k] * fps - 1e-6) for k in ("start", "old_end", "new_end")
+    )
+    shift = new_end - old_end
+    plan["frame_shift"] = shift
+    if abs(shift - (plan["new_end"] - plan["old_end"]) * fps) > 0.50001:
+        raise ValueError("Uncertain retake frame boundary. Compare matched segments separately")
+    for index, (t, frame) in enumerate(baseline):
+        if abs(index / fps - t) > 0.002:
+            raise ValueError("Retimed comparison requires a constant-rate baseline")
+        if index < start:
+            yield t, frame
+        elif index == start:
+            for i in range(start, new_end):
+                yield i / fps, None
+        if index >= old_end:
+            yield t + shift / fps, frame
+
+
 def compare(current, stream, old, args, events, issue, report):
     expected = float(stream.duration * stream.time_base) if stream.duration else None
     fps = float(stream.average_rate or stream.guessed_rate or 0)
     plan = schedule(args, events, expected)
+    targets = {}
+    for item in report["issues"]:
+        if item.get("index") and item.get("end", 0) > item["at"]:
+            label = f"caption #{item['index']}"
+            targets.setdefault(label, []).append(item)
+            if len(targets[label]) == 1:
+                plan.append(((item["at"] + item["end"]) / 2, label))
+    plan.sort(reverse=True)
     shots = report["stills"] = []
     baseline = frames(old, old.streams.video[0]) if old else ()
+    if "retake" in report:
+        baseline = rebase(baseline, report["retake"], fps)
     count = 0
     changes = []
     refs = {}
@@ -175,7 +228,11 @@ def compare(current, stream, old, args, events, issue, report):
             if frozen is not None and t - frozen >= args.freeze:
                 issue("REVIEW", "static_interval", frozen, end=round(t, 4))
             frozen = None
-        if old and not misaligned:
+        if prior and prior[1] is None:
+            outside = False
+            if abs(t - prior[0]) > 0.002 or not any(a <= t < b for a, b in args.allow):
+                raise ValueError("Retake falls outside allowed picture times")
+        elif old and not misaligned:
             if (
                 not prior
                 or abs(prior[0] - t) > 0.002
@@ -187,6 +244,8 @@ def compare(current, stream, old, args, events, issue, report):
             else:
                 diff = np.abs(pixels - thumbnail(prior[1]))
                 changed = float(diff.mean()) > 0.9 or np.mean(diff.max(axis=2) > 25) > 0.0015
+                if not changed:
+                    changed = local_change(diff, frame, prior[1])
                 unexpected = changed and not any(a <= t < b for a, b in args.allow)
                 if unexpected:
                     if not outside:
@@ -199,7 +258,7 @@ def compare(current, stream, old, args, events, issue, report):
                 outside = unexpected
         while plan and plan[-1][0] <= t + 0.000001:
             labels.append(plan.pop()[1])
-        if labels and (len(shots) < 94 or "outside edit" in labels):
+        if labels:
             capture(
                 args.out,
                 shots,
@@ -208,6 +267,10 @@ def compare(current, stream, old, args, events, issue, report):
                 ", ".join(labels),
                 prior[1] if prior and not misaligned else None,
             )
+            for label in labels:
+                for item in targets.get(label, []):
+                    item["frame"] = shots[-1]["file"]
+                    item["frame_at"] = shots[-1]["at"]
             last_still = t
         prev = pixels
         last_pts = t
@@ -217,8 +280,7 @@ def compare(current, stream, old, args, events, issue, report):
     duration = last_pts + float(last.duration * last.time_base if last.duration else 1 / (fps or 1))
     if last_still != last_pts:
         capture(args.out, shots, last_pts, last, "last frame")
-    if len(shots) >= 94:
-        issue("REVIEW", "still_limit_reached")
+    report["still_batches"] = (len(shots) + 79) // 80
     for at in args.at:
         if at > last_pts:
             issue("REVIEW", "requested_frame_past_last_pts", at)

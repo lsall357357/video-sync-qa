@@ -1,6 +1,9 @@
 import contextlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,7 +20,7 @@ import sound
 HZ = 8000
 
 
-def movie(path, pcm, edit=(), delay=0):
+def movie(path, pcm, edit=(), delay=0, indices=range(90), tiny=None):
     with av.open(str(path), "w", format="matroska") as dest:
         v = dest.add_stream("ffv1", rate=20)
         v.codec_context.width = 192
@@ -26,10 +29,12 @@ def movie(path, pcm, edit=(), delay=0):
         if pcm is not None:
             a = dest.add_stream("pcm_s16le", rate=HZ)
             a.codec_context.layout = "mono"
-        for i in range(90):
-            image = np.full((108, 192, 3), 55 + i % 10, dtype="uint8")
-            if 24 <= i < 36:
+        for i, source in enumerate(indices):
+            image = np.full((108, 192, 3), 55 + source % 10, dtype="uint8")
+            if 24 <= source < 36:
                 image[:54, :96] = 200
+            if i == tiny:
+                image[32:37, 26:30] = 238
             if i in edit:
                 image[-40:, -48:] = [80, 190, 110]
             f = av.VideoFrame.from_ndarray(image, format="rgb24")
@@ -82,6 +87,285 @@ class Tests(unittest.TestCase):
             code, {"PASS": 0, "REVIEW": 1, "FAIL": 1, "INCOMPLETE": 2}[self.r["status"]]
         )
         return self.r["status"]
+
+    def linked(self):
+        folder = self.root / (self._testMethodName + "-sources")
+        folder.mkdir()
+        audio = folder / "speech.wav"
+        shutil.copyfile(self.ref, audio)
+        doc = {
+            "schema": "narration-timeline/v1",
+            "media": {"speech.wav": audit.sha(audio)},
+            "duration": 4.5,
+            "complete": True,
+            "cues": [
+                dict(id="a", text="21万", start=0, end=1, timing="asr"),
+                dict(id="b", text="结束", start=1, end=2, timing="asr"),
+            ],
+        }
+        self.side = folder / "speech.timeline.json"
+        self.side.write_text(json.dumps(doc))
+        return folder, audio, doc
+
+    def test_timeline_automatically_finds_text_and_times(self):
+        folder, ref, doc = self.linked()
+        video = folder / "film.mkv"
+        shutil.copyfile(self.video, video)
+        sub = folder / "film.srt"
+        sub.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\n12万\n\n2\n00:00:01,000 --> 00:00:02,000\n结束\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check("--reference", ref, ref=False, video=video), "FAIL")
+        bad = self.r["issues"][0]
+        self.assertEqual((bad["index"], bad["expected"], bad["actual"]), (1, "21", "12"))
+        self.assertTrue((self.root / self._testMethodName / bad["frame"]).is_file())
+        self.assertEqual(self.r["captions"]["speech_deltas"], [[2, 0, 0]])
+        self.assertIn("timeline_text", self.r["checks"])
+        self.assertIn("voice_windows", self.r["checks"])
+
+    def test_recheck_missing_extra_repeated_and_numeric(self):
+        folder, ref, doc = self.linked()
+        script = folder / "body.txt"
+        script.write_text("21万。原文。21万。结尾。", encoding="utf-8")
+        captions = folder / "bad.json"
+        captions.write_text(
+            json.dumps([[0, 1, "12万"], [1, 2, "原稿"], [2, 3, "12万"], [3, 4, "结尾"]])
+        )
+        self.check("--script", script, "--captions", captions)
+        self.assertEqual([i["index"] for i in self.r["issues"]], [1, 2, 3])
+        previous = self.root / self._testMethodName / "report.json"
+        out = folder / "second"
+        captions.write_text(
+            json.dumps([[0, 1, "21万"], [1, 2, "原文"], [2, 3, "21万"], [3, 4, "结尾"]])
+        )
+        argv = [
+            "audit",
+            self.video,
+            "--reference",
+            self.ref,
+            "--script",
+            script,
+            "--captions",
+            captions,
+            "--out",
+            out,
+            "--previous",
+            previous,
+        ]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(audit.main(list(map(str, argv))), 0)
+        check = json.loads((out / "report.json").read_text())["recheck"]
+        self.assertTrue(check["comparable"])
+        self.assertEqual(len(check["no_longer_seen"]), 3)
+        self.assertEqual(check["changed_inputs"], ["captions"])
+
+    def test_missing_and_extra_text_can_be_localized(self):
+        folder, _, _ = self.linked()
+        script = folder / "expected.txt"
+        script.write_text("AlphaStart middle End", encoding="utf-8")
+        captions = folder / "captions.json"
+        captions.write_text(json.dumps([[0, 1, "Alpha"], [1, 2, "middle"], [2, 3, "End extra"]]))
+        self.check("--script", script, "--captions", captions)
+        self.assertEqual([i["location"] for i in self.r["issues"]], ["nearest", "cue"])
+        self.assertTrue(all(i["frame"] for i in self.r["issues"]))
+
+    def test_stale_timeline_cannot_certify(self):
+        folder, ref, doc = self.linked()
+        doc["media"]["speech.wav"] = "f" * 64
+        self.side.write_text(json.dumps(doc))
+        self.assertEqual(self.check("--reference", ref, ref=False), "REVIEW")
+        self.assertIn("ignored_timeline", self.codes)
+        self.assertNotIn("timeline", self.r["checks"])
+        self.assertIn("voice_windows", self.r["checks"])
+
+    def test_path_escape_and_symlinks(self):
+        folder, ref, doc = self.linked()
+        doc["media"] = {"../reference.wav": audit.sha(ref), "linked.wav": audit.sha(ref)}
+        try:
+            (folder / "linked.wav").symlink_to(ref)
+        except OSError:
+            pass
+        self.side.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, "No unique"):
+            self.check("--timeline", self.side, ref=False)
+
+    def test_estimated_cues_not_treated_as_measured(self):
+        folder, ref, doc = self.linked()
+        for cue in doc["cues"]:
+            cue["timing"] = "estimated"
+        self.side.write_text(json.dumps(doc))
+        caps = folder / "c.json"
+        caps.write_text(json.dumps([[1, 2, "21万"], [2, 3, "结束"]]))
+        events = folder / "events.json"
+        events.write_text(json.dumps([dict(id="x", cue_id="b", first_visible=1.0)]))
+        self.check("--timeline", self.side, "--events", events, "--captions", caps, ref=False)
+        self.assertEqual(self.codes, ["estimated_visual_anchor"])
+        self.assertEqual(self.r["captions"]["speech_deltas"], [])
+        self.assertNotIn("timeline_times", self.r["checks"])
+
+    def test_generated_srt_is_not_a_second_measurement(self):
+        folder, ref, doc = self.linked()
+        caps = folder / "c.json"
+        caps.write_text(json.dumps([[0, 1, "21万"], [1, 2, "结束"]]))
+        doc["draft_srt_sha256"] = audit.sha(caps)
+        self.side.write_text(json.dumps(doc))
+        self.check("--timeline", self.side, "--captions", caps, ref=False)
+        self.assertIn("generated_caption_draft", self.codes)
+        self.assertEqual(self.r["captions"]["speech_deltas"], [])
+
+    def test_rounding_and_batching(self):
+        folder, _, _ = self.linked()
+        video = folder / "many.mkv"
+        movie(video, None, indices=range(120))
+        path = folder / "events.json"
+        path.write_text(json.dumps([dict(id="tail", cue=4, first_visible=4, exit=6.0004)]))
+        opts = [x for i in range(115) for x in ("--at", i / 20)]
+        self.assertEqual(
+            self.check("--silent", "--events", path, *opts, video=video, ref=False), "PASS"
+        )
+        self.assertGreater(len(self.r["stills"]), 110)
+        self.assertEqual(self.r["still_batches"], 2)
+        self.assertTrue(
+            all((self.root / self._testMethodName / f["file"]).is_file() for f in self.r["stills"])
+        )
+
+    def test_tiny_frame_change(self):
+        folder, _, _ = self.linked()
+        video = folder / "glyph.mkv"
+        movie(video, self.data, tiny=23)
+        self.assertEqual(self.check("--baseline", self.video, video=video), "REVIEW")
+        self.assertEqual(self.r["outside_edits"][0]["start"], 1.15)
+
+    def test_retimed_baseline_does_not_hide_a_later_change(self):
+        folder, ref, doc = self.linked()
+        samples = np.concatenate((self.data[:8000], self.data[12000:]))
+        with wave.open(str(ref), "wb") as w:
+            w.setparams((1, 2, HZ, 0, "NONE", ""))
+            w.writeframes(samples.tobytes())
+        doc.update(
+            media={ref.name: audit.sha(ref)},
+            duration=4,
+            edit=dict(
+                parent_sha256=audit.sha(self.ref),
+                start=0.5,
+                old_end=1.5,
+                new_end=1,
+                shift_seconds=-0.5,
+            ),
+        )
+        self.side.write_text(json.dumps(doc))
+        video = folder / "short.mkv"
+        movie(video, samples, edit={61}, indices=[*range(20), *range(30, 90)])
+        opts = [
+            "--baseline",
+            self.video,
+            "--reference",
+            ref,
+            "--baseline-reference",
+            self.ref,
+            "--allow",
+            "0.5:1",
+            "--allow-audio",
+            "0.5:1",
+        ]
+        self.assertEqual(self.check(*opts, video=video, ref=False), "REVIEW", self.codes)
+        self.assertTrue(self.r["comparison_complete"])
+        self.assertEqual(self.r["outside_audio"], [])
+        self.assertEqual(self.r["outside_edits"], [dict(start=3.05, last_frame=3.05, frames=1)])
+
+    def test_retime_requires_permission_for_both_tracks(self):
+        folder, ref, doc = self.linked()
+        doc["edit"] = dict(
+            parent_sha256=audit.sha(self.ref), start=0.5, old_end=1.5, new_end=1, shift_seconds=-0.5
+        )
+        self.side.write_text(json.dumps(doc))
+        status = self.check(
+            "--baseline",
+            self.video,
+            "--reference",
+            ref,
+            "--baseline-reference",
+            self.ref,
+            "--allow",
+            "0.5:1",
+            ref=False,
+        )
+        self.assertEqual(status, "INCOMPLETE")
+        self.assertIn("allowances", self.r["issues"][0]["message"])
+
+    def test_quiet_tail_is_not_a_false_anchor(self):
+        data = np.zeros(HZ * 3)
+        data[:12000] = np.random.default_rng(22).normal(0, 0.1, 12000)
+        data[12000:12400] = 0.005
+        track = data.copy()
+        track[12000:] = np.random.default_rng(23).normal(0, 0.1, 12000)
+        problems = []
+        rows = sound.alignment(data, track, 0, 1, 0.06, lambda *a, **k: problems.append(a[1]))
+        self.assertFalse(rows[-1]["reliable"])
+        self.assertEqual(rows[-1]["coverage"], "quiet_tail")
+        self.assertEqual(problems, [])
+        data[12000:] = track[12000:]
+        problems = []
+        sound.alignment(data, np.roll(data, 960), 0, 1, 0.06, lambda *a, **k: problems.append(a[1]))
+        self.assertIn("voice_offset", problems)
+
+    @unittest.skipUnless(os.environ.get("NARRATION_STUDIO_CLI"), "Optional two-skill integration")
+    def test_external_producer_and_automatic_discovery(self):
+        folder = self.root / "handoff"
+        folder.mkdir()
+        text = folder / "text.txt"
+        text.write_text("First. Second.", encoding="utf-8")
+        data = folder / "asr.json"
+        data.write_text(
+            json.dumps(
+                dict(
+                    text="First. Second.",
+                    segments=[
+                        dict(
+                            words=[
+                                dict(word="First.", start=0.1, end=1.1),
+                                dict(word="Second.", start=1.2, end=2.1),
+                            ]
+                        )
+                    ],
+                )
+            )
+        )
+        bundle = folder / "bundle"
+        result = subprocess.run(
+            [
+                sys.executable,
+                os.environ["NARRATION_STUDIO_CLI"],
+                "--home",
+                folder,
+                "--offline",
+                "check",
+                "--audio",
+                self.ref,
+                "--text",
+                text,
+                "--transcript",
+                data,
+                "--out",
+                bundle,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ref = bundle / self.ref.name
+        shutil.copyfile(self.ref, ref)
+        cut = bundle / "delivery.mkv"
+        shutil.copyfile(self.video, cut)
+        cut.with_suffix(".vtt").write_text(
+            "WEBVTT\n\n00:00.100 --> 00:01.100\nFirst.\n\n00:01.200 --> 00:02.100\nSecond.\n"
+        )
+        self.assertEqual(self.check("--reference", ref, ref=False, video=cut), "PASS", self.codes)
+        self.assertEqual(self.r["timeline"]["measured"], 2)
+        self.assertEqual(self.r["captions"]["speech_deltas"], [[1, 0, 0], [2, 0, 0]])
+        self.assertIn("timeline_text", self.r["checks"])
+        self.assertIn("timeline_times", self.r["checks"])
 
     def test_good_cut(self):
         self.assertEqual(

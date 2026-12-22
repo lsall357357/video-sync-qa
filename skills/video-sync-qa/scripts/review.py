@@ -24,6 +24,9 @@ def write(out, r):
     issues = r["issues"]
     check_names = {
         "hashes": "输入指纹",
+        "timeline": "配音时间轴",
+        "timeline_text": "时间轴原文比对",
+        "timeline_times": "配音时点参考",
         "lock": "锁定版本",
         "video_decode": "逐帧解码",
         "audio_decode": "音频解码",
@@ -56,6 +59,19 @@ section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100
 <p class="note">未提供的证据不计入通过项。连续观看与听审需单独记录。</p>
 <small>{escape(" · ".join(check_names[c] for c in r["checks"]))}</small>'''
     ]
+    if "timeline" in r["checks"]:
+        sheet = r["timeline"]
+        parts.append(
+            f"<p>配音时间轴 · {sheet['count']} 条，{sheet['measured']} 条带语音时点。估算时点仅用于制作参考。</p>"
+        )
+    if r.get("recheck"):
+        check = r["recheck"]
+        summary = (
+            f"同一位置仍存在 {len(check['repeated'])} 项，本次未见 {len(check['no_longer_seen'])} 项，新出现 {len(check['new'])} 项"
+            if check["comparable"]
+            else "两次检查范围不一致"
+        )
+        parts.append(f"<p>复验 · {summary}</p>")
     if issues:
         parts.append(
             '<h2>问题定位 · Findings</h2><div class="scroll"><table><tr><th>级别</th><th>时间</th><th>检查项</th><th>证据</th></tr>'
@@ -66,8 +82,9 @@ section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100
             details = " · ".join(
                 f"{k}={v}" for k, v in i.items() if k not in ("at", "level", "code")
             )
+            proof = f'<a href="{escape(i["frame"])}">查看实帧</a>　' if i.get("frame") else ""
             parts.append(
-                f'<tr><td class="{i["level"]}">{i["level"]}</td><td>{stamp(i["at"])}</td><td>{escape(i["code"])}</td><td>{escape(details)}</td></tr>'
+                f'<tr><td class="{i["level"]}">{i["level"]}</td><td>{stamp(i["at"])}</td><td>{escape(i["code"])}</td><td>{proof}{escape(details)}</td></tr>'
             )
         parts.append("</table></div>")
     if alignment:
@@ -75,6 +92,11 @@ section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100
             f'<h2>旁白对齐 · Voice timing</h2><p>计划起点 {r["parameters"]["offset"]} s　匹配可信 {len(reliable)}/{len(alignment)}　最大绝对偏移 {maximum} ms</p><div class="bar">'
         )
         for a in alignment:
+            if a.get("coverage") == "quiet_tail":
+                parts.append(
+                    f'<a style="background:#869799" title="{stamp(a["at"])} · 静音尾部，前一语音段已复核"></a>'
+                )
+                continue
             color = (
                 "weak"
                 if not a["reliable"]
@@ -88,9 +110,13 @@ section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100
         )
     if r.get("captions"):
         caps = r["captions"]
-        script = "已比对正文" if "script" in r["checks"] else "未比对正文"
+        script = (
+            "已比对正文"
+            if "script" in r["checks"]
+            else ("已比对时间轴原文" if "timeline_text" in r["checks"] else "未比对正文")
+        )
         parts.append(
-            f"<h2>外挂字幕 · Captions</h2><p>{caps['count']} 条　{script}　有独立语音边界的字幕 {len(caps['speech_deltas'])} 条</p>"
+            f"<h2>外挂字幕 · Captions</h2><p>{caps['count']} 条　{script}　有语音时间参考的字幕 {len(caps['speech_deltas'])} 条</p>"
         )
     if not r.get("events") and not r["parameters"]["silent"]:
         parts.append("<p class='note'>未提供画面事件表，未核对旁白所指的对象是否按时出现。</p>")
@@ -114,7 +140,11 @@ section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100
         parts.append(
             f"<h2>实片抽帧 · Encoded frames</h2><p>{note}检查时间点前后、字幕遮挡、视觉重心及可读状态。</p><section>"
         )
+        batch = 0
         for f in r["stills"]:
+            if f["batch"] != batch:
+                batch = f["batch"]
+                parts.append(f"</section><h3>第 {batch} 批</h3><section>")
             kind = "pair" if f["comparison"] else ""
             parts.append(
                 f'<figure class="{kind}"><a href="{f["file"]}"><img loading="lazy" src="{f["file"]}" alt="{stamp(f["at"])}"></a><figcaption><b>{stamp(f["at"])}</b>{escape(f["label"])}</figcaption></figure>'

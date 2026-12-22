@@ -2,7 +2,7 @@
 
 **Local video quality control for Codex and AI agents.** Measure voiceover delay and drift, check subtitles against approved text and speech timestamps, inspect visual cues and find unintended changes between video revisions. Works on exported files from any editor. No cloud upload, speech model or API key.
 
-在剪映、Remotion、Canvas 或手绘动画导出后，直接核对成片。可以只查一条片，也可以对照原声、定稿、字幕、事件表和上个版本。结果保存在本机，包含可离线查看的 HTML 报告、带时间的抽帧和 JSON。
+在剪映、Remotion、Canvas 或手绘动画导出后，直接核对成片。可以只查一条片，也可以对照原声、定稿、字幕、事件表和上个版本。字幕差异会定位到具体条目和时间段，附上对应实帧。长片抽帧自动分批，返修后可对照上次检查结果。
 
 | Question | Evidence |
 |---|---|
@@ -46,8 +46,14 @@ Open `review-01/index.html`. For a delivery alone, run `python3 "$QA" audit fina
 
 See [CLI, thresholds and evidence formats](skills/video-sync-qa/references/checks.md) and [agent review instructions](skills/video-sync-qa/SKILL.md). Reports can contain film frames, filenames and excerpts. Keep them private.
 
+## Optional timeline · 可选的配音时间轴
+
+Pass the current narration as `--reference`. The auditor discovers a matching `*.timeline.json` beside it, checks the audio fingerprint and can reuse display text and measured speech times. It always decodes the delivery. A time-shifted pickup requires the parent recording and explicit edit ranges. See [handoff and recheck](skills/video-sync-qa/references/checks.md#timeline-handoff).
+
+可独立验收任意来源的成片。使用 [Local Narration Studio](https://github.com/lsall357357/local-narration-studio) 或兼容工具生成配音时，AI 可以沿用对应的时间轴。没有时间轴也可直接使用录音、SRT、WebVTT、文稿或转写。
+
 ## Development
 
-Run `python3 "$QA" setup`, then `~/.local/share/video-sync-qa/venv/bin/python -m unittest discover -s tests -v` or use an interpreter with the pinned dependencies. Tests create synthetic media in temporary directories. No project files or model downloads are needed. Optional checks use `ruff check .` and `ruff format --check .`.
+Run `python3 "$QA" setup`, then `~/.local/share/video-sync-qa/venv/bin/python -m unittest discover -s tests -v` or use an interpreter with the pinned dependencies. Tests create synthetic media in temporary directories. For the optional end-to-end handoff test, set `NARRATION_STUDIO_CLI` to the absolute path of the producer’s `studio.py` and make FFmpeg available. No project files or model downloads are needed. Optional checks use `ruff check .` and `ruff format --check .`.
 
 Tested on Apple Silicon macOS. Other platforms require compatible binary wheels and codec support. [MIT](LICENSE) covers this project's code and documentation. [PyAV](https://pyav.org/), [FFmpeg](https://ffmpeg.org/legal.html), [NumPy](https://numpy.org/) and [Pillow](https://python-pillow.org/) retain their own licenses.

@@ -8,8 +8,18 @@ import sys
 from pathlib import Path
 
 import cues
+import handoff
 
-ROLES = ("reference", "script", "captions", "events", "words", "baseline")
+ROLES = (
+    "reference",
+    "script",
+    "captions",
+    "events",
+    "words",
+    "baseline",
+    "timeline",
+    "baseline_reference",
+)
 
 
 def sha(path):
@@ -41,10 +51,12 @@ def command():
     audit = commands.add_parser("audit", help="Inspect one delivery")
     for cmd in (lock, audit):
         for key in ROLES:
-            cmd.add_argument("--" + key, type=Path)
+            cmd.add_argument("--" + key.replace("_", "-"), type=Path)
         cmd.add_argument("--out", required=True, type=Path)
     audit.add_argument("video", type=Path)
     audit.add_argument("--lock", type=Path)
+    audit.add_argument("--previous", type=Path, help="Prior report.json for a fresh recheck")
+    audit.add_argument("--no-timeline", action="store_true", help="Disable companion discovery")
     audit.add_argument(
         "--offset",
         type=cues.number,
@@ -140,6 +152,11 @@ def audio(args, report, issue):
                 raise ValueError("Reference has no audio")
             if meta["gaps"] or meta["missing_pts"]:
                 issue("REVIEW", "reference_timestamp_discontinuity")
+            if (
+                "timeline" in report["checks"]
+                and abs(meta["end"] - float(report["timeline"]["duration"])) > 0.05
+            ):
+                issue("FAIL", "timeline_duration_mismatch", expected=meta["end"])
             same = info["packet_sha256"] == meta["packet_sha256"]
             report["same_audio_payload"] = same
             if args.packet_copy and not same:
@@ -155,6 +172,14 @@ def audio(args, report, issue):
             )
             if oldinfo["channels"] != info["channels"] or oldinfo["rate"] != info["rate"]:
                 issue("REVIEW", "audio_format_changed")
+        if "retake" in report:
+            reference, _ = sound.decoded(args.baseline_reference)
+            if old is None or reference is None:
+                raise ValueError("Retiming requires baseline audio")
+            report["baseline_alignment"] = sound.alignment(
+                reference, old, args.offset, args.search, args.tolerance, issue
+            )
+            old = sound.rebase(old, report["retake"])
         report["outside_audio"] = sound.audio_changes(old, samples, args.allow_audio, issue)
 
 
@@ -169,6 +194,9 @@ def main(argv):
             json.dump(files, fp, indent=2)
         print(args.out)
         return 0
+    if args.timeline and (args.silent or args.no_timeline):
+        raise ValueError("Explicit timeline conflicts with --silent or --no-timeline")
+    timeline, link = handoff.discover(args, sha)
     validate(args)
     import picture
     from review import write
@@ -182,7 +210,7 @@ def main(argv):
         parameters={
             k: v
             for k, v in vars(args).items()
-            if k not in ("action", "out", "video", "lock", *ROLES)
+            if k not in ("action", "out", "video", "lock", "previous", *ROLES)
         },
     )
 
@@ -195,6 +223,20 @@ def main(argv):
         report["video_sha256"] = sha(args.video)
         files = report["inputs"] = fingerprints(args)
         report["checks"].append("hashes")
+        if link:
+            report["timeline"] = link
+            if timeline:
+                if (
+                    link["sha256"] != files["timeline"]
+                    or link["reference_sha256"] != files["reference"]
+                ):
+                    raise ValueError("Timeline inputs changed")
+                report["checks"].append("timeline")
+            else:
+                issue("REVIEW", "ignored_timeline", reason=link["ignored"])
+        plan = handoff.retake(args, files, timeline)
+        if plan:
+            report["retake"] = plan
         if args.lock:
             locked = json.loads(args.lock.read_text(encoding="utf-8-sig"))
             if not isinstance(locked, dict) or not locked or set(locked) - set(ROLES):
@@ -204,7 +246,22 @@ def main(argv):
                     issue("FAIL", "locked_input_changed_or_missing", role=name)
             report["locked_roles"] = list(locked)
             report["checks"].append("lock")
-        events = report["events"] = cues.events(args.events)
+        events = report["events"] = cues.events(args.events, timeline, args.offset, issue)
+        if args.words and files["words"] in (
+            files["captions"],
+            files.get("timeline"),
+            (timeline or {}).get("draft_srt_sha256"),
+        ):
+            raise ValueError("Speech times must come from separate evidence")
+        if args.captions:
+            report["captions"], rows, words = cues.captions(args, issue, timeline)
+            if (
+                timeline
+                and not args.words
+                and files["captions"] == timeline.get("draft_srt_sha256")
+            ):
+                report["captions"]["speech_deltas"] = []
+                issue("REVIEW", "generated_caption_draft")
         report["video"] = picture.scan(args, events, issue, report)
         report["checks"].append("video_decode")
         if args.baseline:
@@ -216,12 +273,18 @@ def main(argv):
         if "alignment" in report:
             report["checks"].append("voice_windows")
         if args.captions:
-            report["captions"] = cues.captions(args, duration, issue)
+            cues.validate(rows, duration, issue, "caption")
+            if args.words:
+                cues.validate(words, duration, issue, "speech")
             report["checks"].append("caption_timing")
             if args.script:
                 report["checks"].append("script")
+            elif timeline:
+                report["checks"].append("timeline_text")
             if args.words:
                 report["checks"].append("speech_times")
+            elif timeline and report["captions"]["speech_deltas"]:
+                report["checks"].append("timeline_times")
         if events:
             cues.assess_events(events, duration, args.visual_tolerance, issue)
             report["checks"].append("event_plan")
@@ -231,6 +294,8 @@ def main(argv):
             issue("REVIEW", "no_independent_sync_reference")
         if report["video_sha256"] != sha(args.video) or files != fingerprints(args):
             issue("FAIL", "input_changed_during_audit")
+        if args.previous:
+            report["recheck"] = handoff.recheck(args.previous, report)
         report["status"] = (
             "FAIL"
             if any(i["level"] == "FAIL" for i in report["issues"])

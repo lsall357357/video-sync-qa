@@ -170,6 +170,38 @@ def alignment(ref, actual, offset, search, tolerance, issue):
             short_anchors=anchors,
         )
         rows.append(row)
+        if (
+            not reliable
+            and i
+            and len(ref) - i <= 2 * block
+            and len(rows) >= 2
+            and rows[-2]["reliable"]
+        ):
+            tail = ref[i:]
+            # A decaying edge followed by silence is not an independent voice anchor.
+            # Require the last substantive speech to match in an overlapping window.
+            if (
+                np.max(np.abs(tail)) < 0.02
+                and np.max(np.abs(tail[RATE // 5 :]), initial=0) < 0.0003
+                and np.sqrt(np.mean(tail**2)) < 0.001
+            ):
+                span = block // 2
+                sx = ref[i - span : i + len(x)]
+                sy = np.pad(
+                    actual[max(0, left - span) : right],
+                    (max(0, span - left), max(0, right - len(actual))),
+                )
+                hit = match(sx, sy)
+                if hit and hit[1] >= 0.55 and hit[2] >= 0.04:
+                    delta = (hit[0] - radius) / RATE
+                    row.update(
+                        coverage="quiet_tail",
+                        residual_ms=None,
+                        overlap_residual_ms=round(delta * 1000, 3),
+                    )
+                    if abs(delta) > tolerance:
+                        issue("FAIL", "voice_offset", t, residual_ms=row["overlap_residual_ms"])
+                    continue
         if not reliable:
             issue("REVIEW", "ambiguous_audio", t, correlation=row["correlation"])
         elif abs(residual) > tolerance:
@@ -211,3 +243,11 @@ def audio_changes(before, after, allowed, issue):
     for start, end in intervals:
         issue("REVIEW", "audio_changed_outside_edit", start, end=end)
     return intervals
+
+
+def rebase(before, plan):
+    """Keep comparison PCM outside the edit, skipping the two different takes."""
+    a, b, c = [round(plan[k] * RATE) for k in ("start", "old_end", "new_end")]
+    if not (a < b <= len(before) and a < c):
+        raise ValueError("Retake exceeds baseline sound")
+    return np.concatenate((before[:a], np.zeros(c - a, dtype=before.dtype), before[b:]))

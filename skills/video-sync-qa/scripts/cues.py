@@ -1,9 +1,11 @@
 """Caption checks and explicit relationships between speech and visual cues."""
 
+import difflib
 import json
 import math
 import re
 import unicodedata
+from bisect import bisect_right
 from pathlib import Path
 
 
@@ -79,62 +81,112 @@ def validate(cues, duration, issue, role):
         prev = b
 
 
-def captions(args, duration, issue):
-    cues = list(load(args.captions))
-    validate(cues, duration, issue, "caption")
-    texts = [norm(s) for a, b, s in cues]
+def differences(draft, body, rows, issue, code="caption_text_differs"):
+    # Numeric tokens keep 21 -> 12 together instead of an insertion and a deletion.
+    token = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*(?:%|‰)?|.")
+    left, right = token.findall(draft), token.findall(body)
+    offsets = [0]
+    for text in right:
+        offsets.append(offsets[-1] + len(text))
+    ends = []
+    pos = 0
+    for _, _, text in rows:
+        pos += len(norm(text))
+        ends.append(pos)
+    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    at = 0
+    for op, i, j, k, limit in matcher.get_opcodes():
+        expected = "".join(left[i:j])
+        if op != "equal":
+            start, end = offsets[k], offsets[limit]
+            first = min(len(rows) - 1, bisect_right(ends, start))
+            last = min(len(rows) - 1, bisect_right(ends, max(start, end - 1)))
+            for idx in range(first, last + 1) if rows else [None]:
+                a, b, line = rows[idx] if rows else (None, None, "")
+                issue(
+                    "FAIL" if code == "caption_text_differs" else "REVIEW",
+                    code,
+                    a,
+                    index=idx + 1 if rows else None,
+                    end=b,
+                    character=at,
+                    expected=expected,
+                    actual=body[start:end],
+                    caption=line,
+                    script=draft[max(0, at - 6) : at + len(expected) + 6],
+                    captions=body[max(0, start - 6) : end + 6],
+                    location="nearest" if start == end else "cue",
+                )
+        at += len(expected)
+
+
+def captions(args, issue, timeline):
+    rows = list(load(args.captions))
+    texts = [norm(s) for a, b, s in rows]
     body = "".join(texts)
+    draft = None
     if args.script:
         draft = norm(args.script.read_text(encoding="utf-8-sig"))
-        if not draft or body != draft:
-            i = next(
-                (i for i, (a, b) in enumerate(zip(draft, body)) if a != b),
-                min(len(draft), len(body)),
-            )
-            issue(
-                "FAIL",
-                "caption_text_differs",
-                character=i,
-                script=draft[max(i - 6, 0) : i + 18],
-                captions=body[max(i - 6, 0) : i + 18],
-            )
+    elif timeline:
+        draft = "".join(norm(c["text"]) for c in timeline["cues"])
+    if draft is not None:
+        if not draft:
+            issue("FAIL", "empty_script")
+        if draft != body:
+            differences(draft, body, rows, issue)
     pairs = []
+    words = []
     if args.words:
         words = list(load(args.words, True))
-        validate(words, duration, issue, "speech")
-        if "".join(norm(s) for a, b, s in words) != body or not body:
-            issue("REVIEW", "speech_text_differs_no_time_mapping")
-        else:
-            pos = 0
-            starts = {}
-            ends = {}
-            for a, b, s in words:
-                if norm(s):
-                    starts[pos] = a
-                    pos += len(norm(s))
-                    ends[pos] = b
-            pos = 0
-            for i, ((a, b, _), text) in enumerate(zip(cues, texts), 1):
-                start = starts.get(pos)
-                pos += len(text)
-                end = ends.get(pos)
-                if start is None or end is None or not text:
-                    issue("REVIEW", "speech_boundary_unknown", a, index=i)
-                    continue
-                pairs.append([i, round(a - start, 4), round(b - end, 4)])
-                if max(abs(a - start), abs(b - end)) > args.caption_tolerance:
-                    issue(
-                        "REVIEW",
-                        "caption_speech_offset",
-                        a,
-                        index=i,
-                        start_delta=round(a - start, 4),
-                        end_delta=round(b - end, 4),
-                    )
-    return dict(count=len(cues), speech_deltas=pairs)
+        markers = [True] * len(words)
+    elif timeline:
+        words = [
+            (c["start"] + args.offset, c["end"] + args.offset, c["text"]) for c in timeline["cues"]
+        ]
+        markers = [c["timing"] != "estimated" for c in timeline["cues"]]
+    if words:
+        pos = 0
+        starts, ends = {}, {}
+        for (a, b, s), measured in zip(words, markers):
+            length = len(norm(s))
+            if length and measured:
+                starts[pos] = a
+                ends[pos + length] = b
+            pos += length
+        speech = "".join(norm(s) for a, b, s in words)
+        if speech != body and draft != speech:
+            differences(speech, body, rows, issue, "speech_text_differs")
+        blocks = difflib.SequenceMatcher(None, body, speech, autojunk=False).get_matching_blocks()
+        pos = block = 0
+        for i, ((a, b, _), text) in enumerate(zip(rows, texts), 1):
+            while block + 1 < len(blocks) and blocks[block].a + blocks[block].size <= pos:
+                block += 1
+            m = blocks[block]
+            p = pos + m.b - m.a
+            matches = bool(text and m.a <= pos and pos + len(text) <= m.a + m.size)
+            pos += len(text)
+            if not matches:
+                continue
+            start, end = starts.get(p), ends.get(p + len(text))
+            if start is None or end is None:
+                if args.words:
+                    issue("REVIEW", "speech_boundary_unknown", a, index=i, end=b)
+                continue
+            pairs.append([i, round(a - start, 4), round(b - end, 4)])
+            if max(abs(a - start), abs(b - end)) > args.caption_tolerance:
+                issue(
+                    "REVIEW",
+                    "caption_speech_offset",
+                    a,
+                    index=i,
+                    end=b,
+                    start_delta=round(a - start, 4),
+                    end_delta=round(b - end, 4),
+                )
+    return dict(count=len(rows), speech_deltas=pairs), rows, words
 
 
-def events(path):
+def events(path, timeline=None, offset=0, issue=None):
     if not path:
         return []
     items = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -145,7 +197,17 @@ def events(path):
         key = item["id"]
         if not isinstance(key, str) or not key or any(x["id"] == key for x in result):
             raise ValueError("Each event needs a unique string id")
-        cue = number(item.get("cue", item.get("expected")))
+        if "cue_id" in item and "cue" not in item and "expected" not in item:
+            anchor = next(
+                (c for c in (timeline or {}).get("cues", []) if c["id"] == item["cue_id"]), None
+            )
+            if not anchor:
+                raise ValueError(f"Missing narration cue for event {key}")
+            cue = number(anchor["start"]) + offset
+            if anchor["timing"] == "estimated" and issue:
+                issue("REVIEW", "estimated_visual_anchor", cue, id=key)
+        else:
+            cue = number(item.get("cue", item.get("expected")))
         e = dict(
             id=key, cue=cue, appear=number(item.get("appear", cue)), reason=item.get("reason", "")
         )
@@ -180,7 +242,7 @@ def assess_events(events, duration, tolerance, issue):
         if abs(planned - cue) > tolerance and not ev["reason"]:
             issue("REVIEW", "unexplained_visual_lead_or_delay", planned, id=key, cue=cue)
         times = [ev[k] for k in ("appear", "readable", "emphasis", "exit") if k in ev]
-        if times != sorted(times) or max([cue, *times]) > duration or planned >= duration:
+        if times != sorted(times) or max([cue, *times]) > duration + 0.001 or planned >= duration:
             issue("FAIL", "invalid_event_order_or_bounds", planned, id=key)
         if "roi" not in ev and "first_visible" not in ev:
             issue("REVIEW", "no_visual_measurement", planned, id=key)
